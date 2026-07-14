@@ -6,8 +6,9 @@ Deployed auf Railway für Softr Integration
 
 from flask import Flask, request, jsonify
 import pandas as pd
+import requests
 import sys
-from typing import Dict, List, Tuple
+from typing import Dict, List, Tuple, Optional
 import os
 
 app = Flask(__name__)
@@ -17,6 +18,13 @@ app = Flask(__name__)
 # ============================================================================
 
 CSV_PATH = "01_Methoden_Matching-Grid view.csv"
+
+# Airtable-Konfiguration (Werte kommen aus Railway Environment Variables,
+# NIEMALS hier im Code hardcoden)
+AIRTABLE_TOKEN = os.environ.get("AIRTABLE_TOKEN")
+AIRTABLE_BASE_ID = os.environ.get("AIRTABLE_BASE_ID", "appyOMpwsiIQI4IMU")
+AIRTABLE_TABLE_NAME = os.environ.get("AIRTABLE_TABLE_NAME", "03_Nutzereingaben_Canvas")
+AIRTABLE_API_URL = f"https://api.airtable.com/v0/{AIRTABLE_BASE_ID}/{AIRTABLE_TABLE_NAME}"
 
 DIMENSIONS = [
     "Kundendimension",
@@ -167,6 +175,69 @@ def rank_methods(interview_answers: Dict, top_n: int = 3) -> List[Tuple[str, str
     return scores[:top_n]
 
 # ============================================================================
+# AIRTABLE INTEGRATION
+# ============================================================================
+
+def find_record_by_canvas_id(canvas_id: str) -> Optional[str]:
+    """Sucht den Airtable Record mit passendem canvas_id-Feld.
+    Gibt die interne Airtable Record-ID (recXXXXXXXXXXXXXX) zurück, oder None."""
+
+    if not AIRTABLE_TOKEN:
+        print("⚠️ AIRTABLE_TOKEN nicht gesetzt, überspringe Airtable-Lookup")
+        return None
+
+    headers = {"Authorization": f"Bearer {AIRTABLE_TOKEN}"}
+    params = {
+        "filterByFormula": f"{{canvas_id}} = '{canvas_id}'",
+        "maxRecords": 1
+    }
+
+    try:
+        resp = requests.get(AIRTABLE_API_URL, headers=headers, params=params, timeout=10)
+        resp.raise_for_status()
+        records = resp.json().get("records", [])
+        if records:
+            return records[0]["id"]
+        print(f"⚠️ Kein Airtable-Record mit canvas_id='{canvas_id}' gefunden")
+        return None
+    except requests.exceptions.RequestException as e:
+        print(f"❌ Airtable-Lookup fehlgeschlagen: {e}")
+        return None
+
+
+def update_airtable_record(record_id: str, methode_id: str, methode_name: str) -> bool:
+    """Aktualisiert methode_id und methode_name im gegebenen Airtable-Record."""
+
+    if not AIRTABLE_TOKEN:
+        print("⚠️ AIRTABLE_TOKEN nicht gesetzt, überspringe Airtable-Update")
+        return False
+
+    headers = {
+        "Authorization": f"Bearer {AIRTABLE_TOKEN}",
+        "Content-Type": "application/json"
+    }
+    payload = {
+        "fields": {
+            "methode_id": methode_id,
+            "methode_name": methode_name
+        }
+    }
+
+    try:
+        resp = requests.patch(
+            f"{AIRTABLE_API_URL}/{record_id}",
+            headers=headers,
+            json=payload,
+            timeout=10
+        )
+        resp.raise_for_status()
+        return True
+    except requests.exceptions.RequestException as e:
+        print(f"❌ Airtable-Update fehlgeschlagen: {e}")
+        return False
+
+
+# ============================================================================
 # FLASK ENDPOINTS
 # ============================================================================
 
@@ -189,7 +260,8 @@ def match():
     {
         "budget": "Gering|Mittel|Hoch",
         "ecosystem": "Ja|Nein",
-        "pain": "Manuelle Prozesse|Kein digitaler Vertrieb|Fehlende Kundendaten|Skalierung stockt"
+        "pain": "Manuelle Prozesse|Kein digitaler Vertrieb|Fehlende Kundendaten|Skalierung stockt",
+        "canvas_id": "optional - falls gesetzt, wird der passende Airtable-Record aktualisiert"
     }
 
     Output:
@@ -198,7 +270,8 @@ def match():
         "top_methods": [
             {"rank": 1, "method_id": "M001", "method_name": "...", "score": 85.5},
             ...
-        ]
+        ],
+        "airtable_updated": true/false   // nur relevant wenn canvas_id mitgeschickt wurde
     }
     """
 
@@ -243,6 +316,19 @@ def match():
                 for rank, (method_id, method_name, score) in enumerate(top_methods, 1)
             ]
         }
+
+        # Optional: bestehenden Airtable-Record aktualisieren, wenn canvas_id mitgeschickt wurde
+        canvas_id = data.get("canvas_id")
+        if canvas_id:
+            top_method_id, top_method_name, _ = top_methods[0]
+            record_id = find_record_by_canvas_id(canvas_id)
+            if record_id:
+                result["airtable_updated"] = update_airtable_record(
+                    record_id, top_method_id, top_method_name
+                )
+            else:
+                result["airtable_updated"] = False
+                result["airtable_error"] = f"Kein Record mit canvas_id='{canvas_id}' gefunden"
 
         return jsonify(result), 200
 
